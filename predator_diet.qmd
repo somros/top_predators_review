@@ -49,7 +49,9 @@ pred_names <- grps %>%
   pull(Name)
 
 # Diet check (realized diets)
-diet <- read.table("data/outputGOA02123_testDietCheck.txt", sep = " ", header = T)
+# diet <- read.table("data/outputGOA02123_testDietCheck.txt", sep = " ", header = T)
+diet <- read.table("data/outputGOA_000DietCheck.txt", sep = " ", header = T)
+
 
 # Process diet data
 diet_long <- diet %>%
