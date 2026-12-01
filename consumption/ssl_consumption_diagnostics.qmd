@@ -1,0 +1,599 @@
+---
+title: "Steller sea lion consumption in Atlantis GOA"
+subtitle: "What the PROD.nc `Eat` tracer means, how to turn it into tons, and why realized consumption is so low"
+author: "Alberto Rovellini"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-summary: "Code"
+    embed-resources: true
+    fig-width: 7
+    fig-height: 4
+execute:
+  warning: false
+  message: false
+---
+
+```{r setup}
+library(here)
+library(ncdf4)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+
+# ---- run and group to analyse ------------------------------------------------
+run_dir  <- here("consumption", "data-raw", "outputFolder")
+run_id   <- "outputGOA02357_test"
+prm_file <- here("consumption", "data-raw", "GOAbioparam.prm")
+run_prm  <- here("consumption", "data-raw", "GOA_run.prm")
+grp_file <- here("consumption", "data-raw", "GOA_Groups.csv")
+fg       <- "Steller_sea_lion"   # name used in the nc variable names
+code     <- "SSL"                # code used in the prm
+yr_from  <- 20                   # analyse years >= yr_from (the run is 30 years long)
+
+# Illustrative target ration for the "what would it take" section.
+# Placeholder: replace with values from an SSL bioenergetics model (e.g. Winship et al. 2002).
+target_pct_bodyN <- 6
+
+# ---- palette (validated categorical slots, light mode) -----------------------
+col_blue <- "#257de0"; col_orange <- "#f47230"; col_aqua <- "#00b894"
+ink <- "#191919"; ink2 <- "#666666"; grid_col <- "#e7e7e7"
+theme_set(theme_minimal(base_size = 11) +
+  theme(panel.grid.major = element_line(colour = grid_col, linewidth = 0.3),
+        panel.grid.minor = element_blank(),
+        axis.text = element_text(colour = ink2), axis.title = element_text(colour = ink2),
+        plot.title = element_text(colour = ink, face = "bold"),
+        plot.subtitle = element_text(colour = ink2),
+        legend.text = element_text(colour = ink2), legend.title = element_text(colour = ink2),
+        legend.position = "top"))
+
+# ---- prm helpers ---------------------------------------------------------------
+prm <- readLines(prm_file)
+prm_scalar <- function(key, lines = prm) {
+  l <- grep(paste0("^", key, "\\s"), lines, value = TRUE)[1]
+  if (is.na(l)) return(NA_real_)
+  as.numeric(strsplit(trimws(l), "\\s+")[[1]][2])
+}
+prm_vector <- function(key, lines = prm) {
+  i <- grep(paste0("^", key, "\\s"), lines)[1]
+  j <- i + 1
+  while (!nzchar(trimws(lines[j]))) j <- j + 1
+  as.numeric(strsplit(trimws(lines[j]), "\\s+")[[1]])
+}
+
+grp   <- read.csv(grp_file)
+nages <- grp$NumCohorts[grp$Code == code]
+
+C_a     <- prm_vector(paste0("C_", code))[1:nages]       # clearance, m3 ind-1 d-1
+mum_a   <- prm_vector(paste0("mum_", code))[1:nages]     # max growth, mg N ind-1 d-1
+E_sp    <- prm_scalar(paste0("E_", code))                # assimilation efficiency (live prey)
+KA_sp   <- prm_scalar(paste0("KA_", code))
+KB_sp   <- prm_scalar(paste0("KB_", code))
+KLP     <- prm_scalar(paste0("KLP_", code))
+KUP     <- prm_scalar(paste0("KUP_", code))
+age_mat <- prm_scalar(paste0(code, "_age_mat"))
+min_dens <- prm_scalar("min_dens")
+X_CN    <- prm_scalar("X_CN")
+k_wetdry <- prm_scalar("k_wetdry")
+Ktmp_mammal <- prm_scalar("Ktmp_mammal")
+predcase <- prm_scalar(paste0("predcase_", code))
+mgN_to_t <- X_CN * k_wetdry / 1e9                        # mg N -> t wet weight
+dt_hours <- as.numeric(strsplit(trimws(grep("^dt\\s", readLines(run_prm), value = TRUE)), "\\s+")[[1]][2])
+```
+
+## Summary
+
+```{r load-data}
+o <- nc_open(file.path(run_dir, paste0(run_id, ".nc")))
+p <- nc_open(file.path(run_dir, paste0(run_id, "PROD.nc")))
+wcnz <- ncatt_get(o, 0, "wcnz")$value          # number of water-column layers in the nc
+tday <- ncvar_get(o, "t") / 86400
+ti   <- which(tday / 365 >= yr_from); nti <- length(ti)
+yrs  <- tday[ti] / 365
+
+rd3 <- function(nc, v) ncvar_get(nc, v, start = c(1, 1, ti[1]), count = c(-1, -1, nti))[1:wcnz, , , drop = FALSE]
+rd2 <- function(nc, v) ncvar_get(nc, v, start = c(1, ti[1]), count = c(-1, nti))
+
+V   <- rd3(o, "volume")                                                            # z, b, t (m3)
+N   <- sapply(1:nages, function(a) rd3(o, paste0(fg, a, "_Nums")),    simplify = "array")  # z, b, t, a
+SN  <- sapply(1:nages, function(a) rd3(o, paste0(fg, a, "_StructN")), simplify = "array")
+RN  <- sapply(1:nages, function(a) rd3(o, paste0(fg, a, "_ResN")),    simplify = "array")
+Eat <- sapply(1:nages, function(a) rd2(p, paste0(fg, a, "_Eat")),     simplify = "array")  # b, t, a
+Gro <- sapply(1:nages, function(a) rd2(p, paste0(fg, a, "_Growth")),  simplify = "array")
+eat_units <- ncatt_get(p, paste0(fg, "1_Eat"), "units")$value
+gro_units <- ncatt_get(p, paste0(fg, "1_Growth"), "units")$value
+stopifnot(eat_units == "mg N m-3 d-1")
+```
+
+```{r estimators}
+# LP bounds on total consumption T = sum_z r_z N_z in one cell, given
+#   sum_z r_z * N_z / V_z = Eat   and   sum_z r_z = Growth / E,   r_z >= 0.
+# A linear objective on this polytope is extremal at vertices, which have <= 2 non-zero r_z.
+lp_bounds <- function(e, S, dz, Nz) {
+  n <- length(dz); Ts <- numeric(0)
+  for (i in seq_len(n)) if (abs(S * dz[i] - e) <= 1e-6 * e) Ts <- c(Ts, S * Nz[i])
+  if (n >= 2) for (i in 1:(n - 1)) for (j in (i + 1):n) {
+    if (abs(dz[j] - dz[i]) < 1e-30) next
+    rj <- (e - S * dz[i]) / (dz[j] - dz[i]); ri <- S - rj
+    if (ri >= -1e-12 * S && rj >= -1e-12 * S) Ts <- c(Ts, max(ri, 0) * Nz[i] + max(rj, 0) * Nz[j])
+  }
+  if (!length(Ts)) return(c(NA, NA))
+  range(Ts)
+}
+
+est <- list(); infeas <- integer(nages); ncells <- integer(nages)
+for (a in 1:nages) {
+  Na <- N[, , , a]; e <- Eat[, , a]; g <- Gro[, , a]
+  Vw <- apply(V, c(2, 3), sum)
+  B  <- (SN[, , , a] + RN[, , , a]) * Na
+  pB <- sweep(B, c(2, 3), apply(B, c(2, 3), sum), "/"); pB[!is.finite(pB)] <- 0
+  T_vol  <- e * Vw                                   # Eat x box water volume
+  T_bw   <- e * apply(pB * V, c(2, 3), sum)          # biomass-weighted layer apportioning (old scripts)
+  T_eq <- T_lo <- T_hi <- matrix(0, dim(e)[1], dim(e)[2])
+  for (b in 1:dim(e)[1]) for (k in 1:dim(e)[2]) {
+    occ <- which(Na[, b, k] > min_dens)
+    if (!length(occ) || e[b, k] <= 0) next
+    ncells[a] <- ncells[a] + 1
+    dz <- Na[occ, b, k] / V[occ, b, k]; Nz <- Na[occ, b, k]
+    T_eq[b, k] <- e[b, k] / sum(dz) * sum(Nz)        # equal per-capita ration across layers
+    bb <- lp_bounds(e[b, k], g[b, k] / E_sp, dz, Nz)
+    if (anyNA(bb)) { infeas[a] <- infeas[a] + 1; T_lo[b, k] <- T_hi[b, k] <- T_eq[b, k] }
+    else { T_lo[b, k] <- bb[1]; T_hi[b, k] <- bb[2] }
+  }
+  est[[a]] <- data.frame(age = a, yr = yrs,
+    eat_x_vol = colSums(T_vol), biomass_weighted = colSums(T_bw), equal_ration = colSums(T_eq),
+    lp_lo = colSums(T_lo), lp_hi = colSums(T_hi),
+    nums = apply(Na, 3, sum), bodyN = apply(B, 3, sum) / apply(Na, 3, sum))
+}
+est <- bind_rows(est)
+
+stock <- est |>
+  group_by(yr) |>
+  summarise(across(c(eat_x_vol, biomass_weighted, equal_ration, lp_lo, lp_hi), ~ sum(.x) * mgN_to_t),
+            nums = sum(nums), .groups = "drop")
+smean <- colMeans(stock[, -1])
+pct_infeas <- round(100 * sum(infeas) / sum(ncells), 1)
+```
+
+```{r holling}
+# Stock-average per-capita ration (mg N ind-1 d-1) from the LP bounds, by age class
+by_age <- est |>
+  group_by(age) |>
+  summarise(r_lo = mean(lp_lo / nums), r_hi = mean(lp_hi / nums), bodyN = mean(bodyN), .groups = "drop") |>
+  mutate(C = C_a, mum = mum_a,
+         max_ration = mum / E_sp,                       # Holling II asymptote
+         P_half = mum / (E_sp * C),                     # prey density giving half the asymptote
+         max_pct = 100 * max_ration / bodyN,
+         real_pct_lo = 100 * r_lo / bodyN, real_pct_hi = 100 * r_hi / bodyN,
+         frac_max_lo = r_lo / max_ration, frac_max_hi = r_hi / max_ration,
+         P_impl_lo = r_lo / (C * (1 - E_sp * r_lo / mum)),   # invert r = C P / (1 + E C P / mum)
+         P_impl_hi = r_hi / (C * (1 - E_sp * r_hi / mum)))
+```
+
+```{r prey-rebuild}
+# Rebuild the prey field SSL see from out.nc + prm, following Avail_Fish() / Calculate_PreyAvail()
+codes_all <- c(grp$Code, "DCsed", "DLsed", "DRsed")
+pp <- sapply(c("pPREY1%s1", "pPREY2%s1", "pPREY1%s2", "pPREY2%s2"),
+             function(f) prm_vector(sprintf(f, code)))
+colnames(pp) <- c("j1", "a1", "j2", "a2"); rownames(pp) <- codes_all  # prey stage (j/a) x predator stage (1/2)
+prey <- rownames(pp)[rowSums(pp) > 0]
+epi_prey <- prey[grp$GroupType[match(prey, grp$Code)] %in% c("MOB_EP_OTHER", "SED_EP_FF", "SED_EP_OTHER", "PHYTOBEN")]
+prey <- setdiff(prey, epi_prey)    # epibenthic prey (mg N m-2) only reachable in the bottom layer; omitted
+agemat_of <- function(cd) prm_scalar(paste0(cd, "_age_mat"))
+
+SNbar <- sapply(1:nages, function(a) apply(SN[, , , a] * N[, , , a], 3, sum) / apply(N[, , , a], 3, sum))  # t, a
+zero <- array(0, dim(V))
+Pav <- replicate(nages, zero, simplify = FALSE); Pgape <- replicate(nages, zero, simplify = FALSE); Praw <- zero
+contrib <- matrix(0, length(prey), nages, dimnames = list(prey, 1:nages))
+gapefrac <- matrix(NA, length(prey), nages, dimnames = list(prey, 1:nages))
+pred_stage <- function(a) if ((a - 1) < age_mat) 1 else 2
+
+for (pc in prey) {
+  nm <- grp$Name[grp$Code == pc]
+  isvert <- grp$GroupType[grp$Code == pc] %in% c("FISH", "SHARK", "BIRD", "MAMMAL")
+  if (!isvert) {
+    Bp <- rd3(o, paste0(nm, "_N")); Bp[!is.finite(Bp)] <- 0
+    Praw <- Praw + Bp
+    for (a in 1:nages) {
+      add <- pp[pc, paste0("j", pred_stage(a))] * Bp
+      Pav[[a]] <- Pav[[a]] + add; Pgape[[a]] <- Pgape[[a]] + Bp
+      contrib[pc, a] <- contrib[pc, a] + sum(add * N[, , , a]) / sum(N[, , , a])
+    }
+    next
+  }
+  am <- agemat_of(pc); tot <- ing <- numeric(nages)
+  for (k in 1:grp$NumCohorts[grp$Code == pc]) {
+    n  <- rd3(o, paste0(nm, k, "_Nums")); s <- rd3(o, paste0(nm, k, "_StructN")); r <- rd3(o, paste0(nm, k, "_ResN"))
+    Bp <- (s + r) * n / V; Bp[!is.finite(Bp)] <- 0
+    Praw <- Praw + Bp
+    ps <- if ((k - 1) >= am) "a" else "j"
+    for (a in 1:nages) {
+      gw <- sweep(s, 3, KLP * SNbar[, a], ">=") & sweep(s, 3, KUP * SNbar[, a], "<="); gw[is.na(gw)] <- FALSE
+      add <- pp[pc, paste0(ps, pred_stage(a))] * gw * Bp
+      Pav[[a]] <- Pav[[a]] + add; Pgape[[a]] <- Pgape[[a]] + gw * Bp
+      contrib[pc, a] <- contrib[pc, a] + sum(add * N[, , , a]) / sum(N[, , , a])
+      tot[a] <- tot[a] + sum(Bp * N[, , , a]); ing[a] <- ing[a] + sum(gw * Bp * N[, , , a])
+    }
+  }
+  gapefrac[pc, ] <- ifelse(tot > 0, ing / tot, NA)
+}
+
+wm <- function(x, w) sum(x * w) / sum(w)
+prey_tab <- bind_rows(lapply(1:nages, function(a) {
+  w <- N[, , , a]; P <- Pav[[a]]
+  r <- C_a[a] * P / (1 + E_sp * C_a[a] * P / mum_a[a])      # Holling II per capita, per cell
+  data.frame(age = a,
+    raw_exp = wm(Praw, w), raw_dom = sum(Praw * V) / sum(V),
+    gape_exp = wm(Pgape[[a]], w),
+    avail_exp = wm(P, w), avail_dom = sum(P * V) / sum(V),
+    pred_t_d = mean(apply(r * w, 3, sum)) * mgN_to_t)
+}))
+pred_total <- sum(prey_tab$pred_t_d)
+
+# horizontal vs vertical overlap, age class 5
+a5 <- min(5, nages); w5 <- N[, , , a5]; P5 <- Pav[[a5]]
+Nb5 <- apply(w5, c(2, 3), sum)
+Pbox_ssl  <- apply(P5 * w5, c(2, 3), sum) / Nb5; Pbox_ssl[!is.finite(Pbox_ssl)] <- 0
+Pbox_mean <- apply(P5 * V, c(2, 3), sum) / apply(V, c(2, 3), sum); Pbox_mean[!is.finite(Pbox_mean)] <- 0
+Pbox_best <- apply(P5, c(2, 3), max)
+Vb <- apply(V, c(2, 3), sum)
+ov <- c(actual = wm(Pbox_ssl, Nb5), even_in_box = wm(Pbox_mean, Nb5), best_layer = wm(Pbox_best, Nb5),
+        domain_mean = sum(Pbox_mean * Vb) / sum(Vb),
+        prey_tracking_boxes = sum(Pbox_mean^2 * Vb) / sum(Pbox_mean * Vb))
+occb <- Nb5 > 0
+ext_all <- (ov["best_layer"] / ov["actual"]) * (mean(prey_tab$raw_exp) / mean(prey_tab$avail_exp))
+vert <- data.frame(layer = paste0("z", 1:wcnz),
+  SSL = sapply(1:wcnz, function(z) sum(w5[z, , ])) / sum(w5),
+  prey = sapply(1:wcnz, function(z) sum((P5 * V)[z, , ][occb])) / sum(sweep(P5 * V, c(2, 3), occb, "*")))
+```
+
+**Is PROD.nc reliable?** Yes. As far as the code can be traced, the `Eat` tracer is a faithful record of the
+consumption the model computes for each SSL age class. Three independent routes agree:
+
+1. **The code** (Atlantis trunk6665_OY). Traced from the feeding function to the netCDF write, with no hidden scaling
+   and no later rescaling of consumption.
+2. **`Eat` combined with `Growth`** (both in PROD.nc). These bound total SSL consumption at
+   **`r signif(smean["lp_lo"], 3)`–`r signif(smean["lp_hi"], 3)` t wet/day**
+   (≈ `r signif(365 * smean["lp_lo"], 2)`–`r signif(365 * smean["lp_hi"], 2)` t/yr) for years `r yr_from`–30.
+3. **Rebuilding the prey field from out.nc.** Prey biomass per cell × `pPREY` × the gape window, fed into the
+   Holling II equation with the prm `C`, `mum` and `E`, predicts **`r signif(pred_total, 3)` t wet/day**.
+
+**Previous post-processing overestimated consumption.** Multiplying `Eat` by box volume, or splitting it across
+layers by biomass, gives `r signif(smean["eat_x_vol"] / smean["lp_hi"], 2)`× and
+`r signif(smean["biomass_weighted"] / smean["lp_hi"], 2)`× the upper bound. The `× 2` timestep correction in
+`consumption_from_PROD.Rmd` should not be applied.
+
+**Realized consumption is about two orders of magnitude below a real sea lion's.** That is
+`r signif(min(by_age$real_pct_lo), 2)`–`r signif(max(by_age$real_pct_hi), 2)` % of body N per day,
+`r signif(100 * min(by_age$frac_max_lo), 2)`–`r signif(100 * max(by_age$frac_max_hi), 2)` % of the maximum ration
+the parameters allow. SSL sit far down the linear part of their Holling II curve. Spatial overlap with prey is
+already good, and gape barely matters. The structural reason intake can stay this low is that **respiration is
+switched off for every mammal and bird** (`KA = 0`). Intake only has to fund growth, so calibrating `C` to
+weight-at-age pins intake at roughly growth ÷ E.
+
+## 1. How Atlantis builds the `Eat` tracer
+
+| Step | What happens | Where (trunk6665_OY/atlantis/atecology) |
+|---|---|---|
+| Registration | `<Group><age>_Eat` is a 2D (box) diagnostic with units hard-coded as `mg N m-3 d-1` | `atBuildTracer.c:725–728` |
+| Parameters | `C` and `mum` are divided by 86400 at read-in, so they're per second | `atBiologyXMLParamIO.c:2482, 2636` |
+| Feeding | `Eat()` is called with `sp = Density = Nums / cell_vol` (individuals per m³ of the **layer**); clearance `CLEAR = Density · C / (1 + Σ prey·E·C/mum)` (Parslow Holling II, `predcase = 0`) | `atvertprocesses.c:1228, 1248`; `atprocess.c:806–812` |
+| Per-layer consumption | `GrazeLive = Σ_prey EATINGinfo × CLEAR`: mg N per m³ of the layer per second, for all individuals of the cohort in that cell. Fish prey enter through `Avail_Fish` | `atprocess.c:900, 1014–1025, 1076` |
+| No later rescaling | `Reconcile_Global_Values` touches invertebrates only; `GrazeLive` is not modified after `Eat()` | `atecology.c:3857–3863` |
+| Same quantity drives growth | per-capita growth = `(E · GrazeLive − Resp) / Density`; `Resp = 0` when `KA = 0` | `atvertprocesses.c:1332, 1363`; `Fish_Respiration` `:1493` |
+| Summed across layers | the surface layer starts the record and deeper layers add to it: a **sum of per-layer densities** | `atecology.c:861–866, 2852–2866`; layer loop top→down `atbiology.c:404` |
+| Time integration | `diag += flux × tsz` once per step (vertebrates have `diagTol = 2`); tsz = `r dt_hours` h in seconds | `atbiology.c:1186–1205`; `atUtilGroupIO.c:650` |
+| Daily reset | the accumulator is zeroed in the surface layer when `bm->flagday` is set, which is the **daytime** flag (day step of 12 h steps); the night step adds to it | `atbiology.c:1147–1156`; `attime.c:266–330` |
+| Write | the box value is written as is, no scaling | `atphysics/atdiagIO.c:286–291` |
+
+Putting it together, for box $b$:
+
+$$
+\texttt{Eat}_b \;=\; \sum_{z \in \text{water layers}} \frac{Q_z}{V_z}
+\qquad [\text{mg N m}^{-3}\,\text{d}^{-1}],
+$$
+
+where $Q_z$ is the cohort's consumption in layer $z$ over the last day before the output time (mg N d⁻¹) and
+$V_z$ is the layer volume.
+
+What this implies:
+
+- **Units.** "m⁻³" means per m³ of each layer, summed over layers. It is not a box-volume mean.
+- **No `× 2`.** Each 12 h step contributes `flux × 43200 s`, and both steps of the day go into the same accumulator.
+  This assumes the output is written after the night step, which fits output times falling on whole days (not
+  traced in the main loop). If it were written after the day step only, every number here would double. That
+  would not change the conclusions.
+- **A daily snapshot.** Each output is the last day's consumption, not an average over the
+  `r round(diff(tday)[1])`-day interval.
+- **The layer split is lost.** Total consumption $\sum_z Q_z$ can't be recovered from `Eat` alone without an
+  assumption about how consumption splits across layers.
+- **`Growth` is per animal** (`r gro_units`), summed over occupied layers in the same way. Because `r paste0("KA_", code)` = `r KA_sp`, $\texttt{Growth}_b = E \sum_{z \in \text{occ}} r_z$, where $r_z$ is the ration per animal
+  in layer $z$.
+
+## 2. From `Eat` to tons per day
+
+Writing $d_z = N_z / V_z$ for SSL density in layer $z$, the two diagnostics give two linear constraints on the
+unknown per-capita rations $r_z \ge 0$:
+
+$$
+\texttt{Eat}_b = \sum_z r_z\, d_z, \qquad \frac{\texttt{Growth}_b}{E} = \sum_z r_z,
+\qquad \text{Total}_b = \sum_z r_z\, N_z .
+$$
+
+The total is linear in $r_z$, so its minimum and maximum over this polytope occur at vertices, which have at most
+two non-zero $r_z$. Enumerating layer pairs gives exact per-cell bounds. In `r pct_infeas` % of occupied cells the
+two equations are mutually inconsistent, probably because `Nums` is a snapshot while `Eat` covers a whole day. For
+those cells the equal-ration estimate is used.
+
+```{r tab-estimators}
+data.frame(
+  Method = c("Eat × box water volume", "Eat split by biomass share, × layer volume (old scripts)",
+             "Equal ration in every layer: r = Eat / Σ(N_z/V_z)", "**Bounds from Eat + Growth (lower)**",
+             "**Bounds from Eat + Growth (upper)**", "Prey rebuild from out.nc + Holling II (Section 4)"),
+  `t wet / day` = signif(unname(c(smean[c("eat_x_vol", "biomass_weighted", "equal_ration", "lp_lo", "lp_hi")], pred_total)), 3),
+  check.names = FALSE) |>
+  kable(caption = sprintf("Total SSL consumption, mean of years %d–30", yr_from))
+```
+
+The equal-ration estimate falls outside the bounds. The rations really do differ between layers, mainly because
+prey density differs by layer, so that assumption can't be used.
+
+```{r fig-timeseries, fig.height = 3.5}
+ggplot(stock, aes(yr)) +
+  geom_ribbon(aes(ymin = lp_lo, ymax = lp_hi), fill = col_blue, alpha = 0.35) +
+  geom_line(aes(y = (lp_lo + lp_hi) / 2), colour = col_blue, linewidth = 0.7) +
+  labs(x = "Model year", y = "t wet weight / day",
+       title = "SSL consumption on each output day",
+       subtitle = "Band = Eat + Growth bounds (all age classes). Each point is one day per output interval.") +
+  expand_limits(y = 0)
+```
+
+## 3. Holling II context: C, mum and E
+
+For `r paste0("predcase_", code)` = `r predcase` (Parslow Holling II), with no temperature correction for SSL (`q10 = 1`),
+the per-capita ration in a layer with available prey density $P$ (mg N m⁻³) is
+
+$$
+r = \frac{C\,P}{1 + E\,C\,P/\mu_m}, \qquad r_{\max} = \frac{\mu_m}{E}, \qquad P_{1/2} = \frac{\mu_m}{E\,C}.
+$$
+
+$C$ is a clearance rate (m³ animal⁻¹ d⁻¹). With $P \ll P_{1/2}$, intake ≈ $C P$.
+
+```{r tab-holling}
+by_age |>
+  transmute(Age = age, C = round(C), mum = signif(mum, 3),
+            `max ration mum/E (% body N/d)` = round(max_pct, 1),
+            `P½ (mg N m⁻³)` = round(P_half, 0),
+            `realized ration (% body N/d)` = sprintf("%.3f–%.3f", real_pct_lo, real_pct_hi),
+            `fraction of max` = sprintf("%.2f–%.2f %%", 100 * frac_max_lo, 100 * frac_max_hi),
+            `implied P (mg N m⁻³)` = sprintf("%.2f–%.2f", P_impl_lo, P_impl_hi)) |>
+  kable(caption = "Feeding parameters versus realized intake (Eat + Growth bounds), by SSL age class")
+```
+
+```{r fig-holling, fig.height = 4}
+ages_show <- unique(pmin(c(1, 5, nages), nages))
+curves <- expand.grid(P = 10^seq(-2, 3.5, length.out = 300), age = ages_show) |>
+  mutate(C = C_a[age], mum = mum_a[age], bodyN = by_age$bodyN[age],
+         ration_pct = 100 * (C * P / (1 + E_sp * C * P / mum)) / bodyN,
+         Age = factor(paste("age class", age), levels = paste("age class", ages_show)))
+pts <- by_age |> filter(age %in% ages_show) |>
+  mutate(P = (P_impl_lo + P_impl_hi) / 2, ration_pct = (real_pct_lo + real_pct_hi) / 2,
+         Age = factor(paste("age class", age), levels = paste("age class", ages_show)))
+ggplot(curves, aes(P, ration_pct, colour = Age)) +
+  geom_line(linewidth = 0.7) +
+  geom_point(data = pts, size = 3, stroke = 1.2, shape = 21, fill = "white") +
+  scale_x_log10(labels = scales::label_number(drop0trailing = TRUE, big.mark = ",")) +
+  scale_y_log10(labels = scales::label_number(drop0trailing = TRUE)) +
+  scale_colour_manual(values = c(col_blue, col_orange, col_aqua)) +
+  labs(x = "Available prey density P (mg N m⁻³, log)", y = "Daily ration (% body N, log)", colour = NULL,
+       title = "SSL feed far down the linear part of their functional response",
+       subtitle = "Lines: Holling II from prm C, mum, E. Circles: realized ration and implied prey density.")
+```
+
+Main points:
+
+- **The ceiling `mum/E` is realistic to generous** (`r round(min(by_age$max_pct), 0)`–`r round(max(by_age$max_pct), 0)` % of body N per day).
+  `mum` is not what limits intake.
+- **SSL feed at about 1/100 to 1/1000 of `P½`.** Intake is effectively `C × P`. Every age class implies nearly the
+  same prey density (`r sprintf("%.2f–%.2f", min(by_age$P_impl_lo), max(by_age$P_impl_hi))` mg N m⁻³), as expected
+  if they share a prey field. That is also a consistency check on the decoding.
+- **Tuned `C` falls with age while `mum` rises.** That pushes adults even further into the linear regime.
+
+## 4. Independent check: rebuilding the SSL prey field from out.nc
+
+Available prey per cell = Σ over prey and prey age class of `pPREY` (prey stage × SSL stage) × hard gape window
+(`KLP` = `r sprintf("%g", KLP)`, `KUP` = `r sprintf("%g", KUP)` × SSL structural N) × prey biomass density in the same box and layer. This
+mirrors `Avail_Fish()`, with `pSTOCK` = 1 (single stocks), no refuge model and no turbidity refuge for SSL.
+Epibenthic prey (`r paste(epi_prey, collapse = ", ")`, `pPREY` ≈ 0.01) are omitted.
+
+Plugging these cell-level prey fields into the Holling II equation predicts **`r signif(pred_total, 3)` t/day**,
+against **`r signif(smean["lp_lo"], 3)`–`r signif(smean["lp_hi"], 3)` t/day** from `Eat` + `Growth`.
+
+### Where the prey goes
+
+```{r fig-waterfall, fig.height = 3}
+wf <- prey_tab |>
+  summarise(`All diet items (raw)` = mean(raw_exp), `Inside gape window` = mean(gape_exp),
+            `After pPREY (available)` = mean(avail_exp)) |>
+  pivot_longer(everything(), names_to = "step", values_to = "P") |>
+  mutate(step = factor(step, levels = rev(step)))
+ggplot(wf, aes(P, step)) +
+  geom_col(fill = col_blue, width = 0.6) +
+  geom_text(aes(label = sprintf("%.2f", P)), hjust = -0.15, colour = ink, size = 3.5) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.15))) +
+  labs(x = "mg N m⁻³ (weighted by SSL numbers, mean of age classes)", y = NULL,
+       title = "Prey density SSL experience, step by step",
+       subtitle = sprintf("For scale: P½ ranges from %.0f to %.0f mg N m⁻³", min(by_age$P_half), max(by_age$P_half)))
+```
+
+- **Gape.** Only a small effect: raw → in-window `r sprintf("%.1f → %.1f", mean(prey_tab$raw_exp), mean(prey_tab$gape_exp))`.
+  It excludes the smallest forage fish for older SSL (capelin, forage slope, most eulachon, about half the
+  sandlance) and nothing else that matters. The same check is worth running for the whales, where `KLP` = 1e-4 on
+  a very large body could cut off forage fish.
+- **`pPREY`.** Removes most of what remains (effective availability ≈ `r round(mean(prey_tab$avail_exp) / mean(prey_tab$gape_exp), 2)`).
+  Even at the cap, though, available prey would be only `r round(mean(prey_tab$gape_exp) / mean(prey_tab$avail_exp), 0)`×
+  higher, against a gap of about two orders of magnitude.
+
+```{r tab-gape}
+gf <- gapefrac[, ages_show, drop = FALSE]
+gf <- ifelse(is.na(gf), "n/a (invertebrate)", sprintf("%.2f", gf))
+as.data.frame(gf) |> setNames(paste("SSL age", ages_show)) |>
+  kable(caption = "Fraction of each prey's biomass (in SSL cells, weighted by SSL numbers) inside the gape window")
+```
+
+```{r tab-contrib}
+data.frame(round(100 * sweep(contrib, 2, colSums(contrib), "/")[, ages_show, drop = FALSE], 1)) |>
+  setNames(paste("SSL age", ages_show)) |>
+  kable(caption = "Share (%) of the available prey SSL experience, by prey group")
+```
+
+### Spatial overlap
+
+```{r tab-overlap}
+data.frame(Scenario = c("Actual distribution", "SSL spread evenly through each box's volume",
+                        "All SSL in the best layer of their box", "SSL allocated to boxes in proportion to prey",
+                        "Domain mean (volume-weighted)"),
+           `Available prey (mg N m⁻³)` = format(signif(unname(ov[c("actual", "even_in_box", "best_layer", "prey_tracking_boxes", "domain_mean")]), 3), drop0trailing = TRUE),
+           check.names = FALSE) |>
+  kable(caption = sprintf("Available prey experienced by SSL age class %d under alternative distributions", a5))
+```
+
+```{r fig-vertical, fig.height = 3.2}
+vert |>
+  pivot_longer(c(SSL, prey), names_to = "what", values_to = "share") |>
+  mutate(what = factor(ifelse(what == "SSL", "SSL numbers", "Available prey biomass (in SSL boxes)"),
+                       levels = c("SSL numbers", "Available prey biomass (in SSL boxes)"))) |>
+  ggplot(aes(share, layer, fill = what)) +
+  geom_col(position = position_dodge(width = 0.75), width = 0.7, colour = "white", linewidth = 0.5) +
+  scale_x_continuous(labels = scales::percent) +
+  scale_fill_manual(values = c(col_blue, col_orange)) +
+  labs(x = "Share across water layers", y = "nc layer", fill = NULL,
+       title = "Vertical distribution: SSL versus their available prey",
+       subtitle = sprintf("Age class %d, years %d–30, pooled over boxes with SSL", a5, yr_from))
+```
+
+- **Horizontally, SSL already sit in prey-rich boxes.** They experience
+  `r round(ov["actual"] / ov["domain_mean"], 0)`× the domain-mean available prey. Allocating them in proportion
+  to prey would add only `r round(ov["prey_tracking_boxes"] / ov["actual"], 1)`×.
+- **Vertically, the distribution is neutral.** Most SSL sit in one layer that holds a minority of the available
+  prey, yet the result equals spreading them evenly through the box. The best-case vertical placement gives
+  `r round(ov["best_layer"] / ov["actual"], 1)`×.
+- **Overall.** In the linear regime intake scales with P. Pushing overlap, `pPREY` and gape to their extremes
+  together gives about `r round(ext_all)`×, which is short of the gap and not a change anyone would want to make.
+
+## 5. Why intake is so low, and what would raise it
+
+### Respiration is off for all mammals and birds
+
+```{r tab-KA}
+ka <- grep("^KA_[A-Z]+\\s", prm, value = TRUE)
+ka <- data.frame(code = sub("^KA_([A-Z]+).*", "\\1", ka), KA = as.numeric(sapply(strsplit(ka, "\\s+"), `[`, 2)))
+ka$type <- grp$GroupType[match(ka$code, grp$Code)]
+ka |> group_by(type) |>
+  summarise(groups = n(), `KA = 0` = sum(KA == 0), `KA range` = sprintf("%.4g–%.4g", min(KA), max(KA)), .groups = "drop") |>
+  kable(caption = "Respiration coefficient KA by group type")
+```
+
+With `KA = 0`, per-capita growth = `E × intake`. Everything eaten, after assimilation, goes into structural and
+reserve N. Calibrating to weight-at-age and abundance therefore forces intake down to roughly
+(growth + reproduction) ÷ E. A real sea lion spends most of its intake on metabolism, and that is the part the
+model leaves out. This also explains why the low Q/B in `consumption_from_PROD.Rmd` extends to the other mammals
+and birds.
+
+### Rescaling C up and E down leaves SSL growth exactly unchanged
+
+Growth per animal is
+
+$$
+g = E\,r = \frac{(E C)\,P}{1 + (E C)\,P/\mu_m},
+$$
+
+which depends on $C$ and $E$ **only through the product $EC$**. Scaling $C \to fC$ and $E \to E/f$ therefore leaves
+SSL growth identical everywhere, whether in the linear regime or near saturation. It multiplies intake by exactly
+$f$ and raises the ceiling $\mu_m/E$ by $f$. This is the clearance-rate analogue of what other modelers did by
+raising `mum` and lowering `E`. For a predator in the linear regime, raising `mum` does nothing; `C` is the lever.
+
+It is not neutral for the rest of the model. Predation mortality on SSL prey rises by $f$. The extra unassimilated
+N, a fraction $1 - E$ of intake, is released as ammonia and detritus (split by `FDG`). So prey groups will need
+re-tuning, which is the point if the goal is realistic predation pressure.
+
+### Using respiration as the sink instead
+
+Respiration enters as `g = E·r − Resp`, with
+`Resp = exp(Ktmp · T) · KA · ((SN + RN) · X_CN)^KB` per animal per day.
+
+- **Temperature.** `Ktmp_mammal` (currently `r Ktmp_mammal`) is a single global value for all mammals
+  (`atBiologyXMLParamIO.c:3931`), so setting it to 0 removes the temperature dependence for mammals only.
+  `Ktmp_bird` does the same for birds.
+- **Without temperature, the form is allometric** (`KB` = `r KB_sp`; Kleiber's exponent is 0.75), which is the
+  standard endotherm maintenance form.
+- **Respiration doesn't raise intake by itself.** In the linear regime intake is `C × P` regardless of `KA`. It
+  only lowers net growth: with `C` unchanged, SSL would draw down reserves (`flag_shrinkfat = 1`) and starve
+  (`mStarve`). Intake rises only when `C` is re-tuned upward to restore weight-at-age. In that sense `KA` and a
+  lower `E` play the same role: a sink that lets `C` be large without SSL overgrowing.
+
+How they differ:
+
+| | Lower `E` (with `C` raised) | Add `KA` (with `C` raised) |
+|---|---|---|
+| Cost scales with | intake (proportional) | body mass (fixed maintenance) |
+| Calibration | exact invariance of growth via $EC$; simple | growth changes nonlinearly; needs re-tuning |
+| Response to prey decline | growth falls in proportion; no condition crash | intake can drop below maintenance → reserve loss, starvation mortality; responds to nutritional stress |
+| Meaning of `E` | stops being assimilation efficiency; becomes gross growth efficiency | stays a realistic assimilation efficiency (~0.8–0.9) |
+| Extra settings | none | `Ktmp_mammal = 0`; `KST_mammal` cuts respiration to 30 % when reserves fall below `Kthresh2` |
+| N recycling | `(1−E)` split between NH and detritus by `FDG` | respiration released entirely as NH |
+
+### What it would take for SSL (illustrative)
+
+The target ration below is a placeholder (`target_pct_bodyN` = `r target_pct_bodyN` % of body N per day for every
+age class). Body N and body wet mass share the model's conversion factor, so this equals % of body wet mass.
+Replace it with age-specific requirements from an SSL bioenergetics model before using these numbers.
+
+```{r tab-scenarios}
+scen <- by_age |>
+  mutate(r_cur = (r_lo + r_hi) / 2, P = (P_impl_lo + P_impl_hi) / 2,
+         r_tgt = target_pct_bodyN / 100 * bodyN,
+         f = r_tgt / r_cur,
+         # Route A: C x f, E / f (growth exactly unchanged)
+         C_A = C * f, E_A = E_sp / f,
+         # Route B: keep E, add respiration (Ktmp = 0) so that E * r_tgt - Resp = E * r_cur
+         resp = E_sp * (r_tgt - r_cur),
+         C_B = ifelse(E_sp * r_tgt < mum, r_tgt / (P * (1 - E_sp * r_tgt / mum)), NA),
+         KA_085 = resp / (bodyN * X_CN)^0.85, KA_075 = resp / (bodyN * X_CN)^0.75)
+scen |>
+  transmute(Age = age, `current ration (% body N/d)` = round(100 * r_cur / bodyN, 3), `scale f` = round(f),
+            `A: C` = signif(C_A, 3), `A: E` = signif(E_A, 2),
+            `B: C` = signif(C_B, 3), `B: KA (KB=0.85)` = signif(KA_085, 3), `B: KA (KB=0.75)` = signif(KA_075, 3)) |>
+  kable(caption = sprintf("Parameters giving a %g %% body-N daily ration at current prey availability while keeping current growth", target_pct_bodyN))
+```
+
+- **Route A** (C × f, E ÷ f) needs `E` values far below any real assimilation efficiency. That is the cost of
+  using `E` as the only sink.
+- **Route B** keeps `E` realistic, but the implied `KA` must be one value per species. With the current
+  `KB` = 0.85 the implied `KA` is nearly constant across age classes
+  (`r sprintf("%.3f–%.3f", min(scen$KA_085), max(scen$KA_085))`). With `KB` = 0.75 it drifts
+  (`r sprintf("%.2f–%.2f", min(scen$KA_075), max(scen$KA_075))`). So under this target, one `KA` near
+  `r sprintf("%.2f", median(scen$KA_085))` with `KB` = 0.85 would work for every age class. For scale, fish in this
+  model use `KA` ≈ 0.002–0.015.
+- **Either route raises predation on SSL prey by about `f`.** Prey groups will need re-tuning.
+
+## 6. Caveats and open items
+
+- **Output timing.** It's assumed the PROD.nc write follows the night step, so each value covers a full day. If not,
+  everything doubles, which doesn't change any conclusion.
+- **Sampling.** Each output is one day per output interval. Annual totals interpolate between those days.
+- **Assumptions behind the bounds.** They assume `growth_scalar = 1` and `Resp = 0` (true here because `KA = 0`).
+  The `r 100 - pct_infeas` % feasibility rate supports this.
+- **Omissions in the prey rebuild.** Epibenthic prey and catch-eating are omitted, and stock-mean structural N is
+  used for the gape window.
+- **Scope.** This analysis covers one run (`r run_id`). The same code applies to other vertebrates by changing `fg`
+  and `code` in the setup chunk. The `Eat` + `Growth` bounds need `KA = 0`; for fish, respiration has to be added
+  back into the `Growth` constraint.
+
+```{r cleanup, include = FALSE}
+nc_close(o); nc_close(p)
+```

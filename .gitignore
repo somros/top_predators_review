@@ -3,3 +3,6 @@
 .Ruserdata
 *.Rdata
 
+
+# Atlantis run inputs/outputs (separate repo, large)
+consumption/data-raw/
